@@ -1,7 +1,7 @@
 import { initializeApp }                              from "firebase/app";
 import { getFirestore }                               from "firebase/firestore";
 import { getStorage }                                 from "firebase/storage";
-import { getAuth, signInAnonymously, onAuthStateChanged } from "firebase/auth";
+import { getAuth, signInAnonymously } from "firebase/auth";
 import { initializeAppCheck, ReCaptchaEnterpriseProvider } from "firebase/app-check";
 
 const firebaseConfig = {
@@ -39,20 +39,12 @@ try {
   // ── Anonymous Auth ────────────────────────────────────────────────────────
   // ทำให้ทุก request มี request.auth != null
   // → บอต/สคริปต์ภายนอกที่ไม่มี Firebase auth token จะถูกบล็อกที่ Rules ทันที
-  authReady = new Promise((resolve) => {
-    // ถ้า sign-in สำเร็จหรือมี session เดิมอยู่แล้ว → resolve ทันที
-    const unsub = onAuthStateChanged(auth, (user) => {
-      if (user) {
-        unsub();
-        resolve(user);
-      }
-    });
-    signInAnonymously(auth).catch((err) => {
+  authReady = auth.authStateReady()
+    .then(() => auth.currentUser || signInAnonymously(auth).then(({ user }) => user))
+    .catch((err) => {
       console.error("❌ Anonymous sign-in failed:", err.code, err.message);
-      unsub();
-      resolve(null); // resolve null เพื่อไม่ให้แอปค้าง (Firestore จะ error แทน)
+      return null;
     });
-  });
 
   console.log("🔥 Firebase initialized (App Check 🛡️ + Anonymous Auth 🔐)");
 } catch (error) {

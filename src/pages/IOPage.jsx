@@ -1,3 +1,4 @@
+import ProfileData from '../components/ProfileData';
 import React, { useState, useRef, useEffect } from 'react';
 import { C, STATUS } from '../constants';
 import { sCard, sBtn, sInp } from '../styles';
@@ -274,7 +275,7 @@ function fmtBackupDate(iso) {
   return `${d.toLocaleDateString('th-TH', { dateStyle: 'long' })} เวลา ${d.toLocaleTimeString('th-TH', { timeStyle: 'short' })}`;
 }
 
-export default function IOPage({ data, update, toast, saveClassRosters, initialClasses }) {
+export default function IOPage({ data, update, toast, loadProfiles, saveClassRosters, initialClasses }) {
   const fileRef       = useRef(null);
   const importSectionRef = useRef(null);
   const [selectedRooms, setSelectedRooms] = useState(initialClasses);
@@ -285,6 +286,7 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
   useEffect(() => {
     if (initialClasses.length) importSectionRef.current?.scrollIntoView({ block: 'start' });
   }, [initialClasses]);
+  const [backupBusy, setBackupBusy] = useState(false);
   const [lastBackup, setLastBackup] = useState(() => localStorage.getItem(BACKUP_KEY));
   const [printModal,    setPrintModal]    = useState(false);
   const [printSelected, setPrintSelected] = useState(() => new Set());
@@ -315,8 +317,10 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
   const toggleSubj    = id => setExportSubjs(p => ({ ...p, [id]: !p[id] }));
 
   // --------- JSON Backup ---------
-  const doJsonBackup = () => {
+  const doJsonBackup = async () => {
+    setBackupBusy(true);
     try {
+      const profiles = await loadProfiles(data.students.map(student => student.id));
       const exportObj = {
         exportedAt: new Date().toISOString(),
         appVersion: 2,
@@ -329,7 +333,7 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
         categories: data.categories,
         scores: data.scores,
         attendance: data.attendance,
-        profiles: data.profiles,
+        profiles: { ...profiles, ...data.profiles },
         savings: data.savings,
         conduct: data.conduct,
         calendar: data.calendar,
@@ -347,6 +351,8 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
       toast('💾 สำรองข้อมูลสำเร็จ ✓', 'success');
     } catch (e) {
       toast('สำรองข้อมูลไม่สำเร็จ: ' + e.message, 'error');
+    } finally {
+      setBackupBusy(false);
     }
   };
 
@@ -357,12 +363,12 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
     setPrintModal(true);
   };
 
-  const doPrintCards = () => {
+  const doPrintCards = (profiles) => {
     const students = data.students
       .filter(s => s.classId === data.homeroom && printSelected.has(s.id))
       .sort((a, b) => (a.number || 999) - (b.number || 999));
     if (!students.length) return toast('กรุณาเลือกนักเรียนอย่างน้อย 1 คน', 'error');
-    const html = buildCardHtml(students, data.profiles, data);
+    const html = buildCardHtml(students, profiles, data);
     const w = window.open('', '_blank');
     w.document.write(html);
     w.document.close();
@@ -426,8 +432,9 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
         const hrStudents = data.students
           .filter(s => s.classId === data.homeroom)
           .sort((a, b) => (a.number || 999) - (b.number || 999));
+        const profiles = { ...(await loadProfiles(hrStudents.map(student => student.id))), ...data.profiles };
         const rows = hrStudents.map(s => {
-          const p = data.profiles?.[s.id] || emptyProfile();
+          const p = profiles[s.id] || emptyProfile();
           return {
             'เลขที่': s.number || '', 'รหัส': s.id, 'ชื่อ-สกุล': s.name,
             'เลขบัตรประชาชน': p.idCard || '', 'วันเกิด': p.birthday || '',
@@ -631,8 +638,8 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
             ⚠️ ยังไม่เคยสำรองข้อมูล
           </div>
         )}
-        <button onClick={doJsonBackup} style={{ ...sBtn(true), width: '100%', padding: 14, fontSize: 16, background: 'linear-gradient(135deg,#16A34A,#15803D)', marginBottom: 10 }}>
-          💾 สำรองข้อมูลเดี๋ยวนี้
+        <button onClick={doJsonBackup} disabled={backupBusy} style={{ ...sBtn(true), width: '100%', padding: 14, fontSize: 16, background: 'linear-gradient(135deg,#16A34A,#15803D)', marginBottom: 10 }}>
+          {backupBusy ? "กำลังสำรองข้อมูล..." : "💾 สำรองข้อมูลเดี๋ยวนี้"}
         </button>
         <input ref={jsonFileRef} type="file" accept=".json" onChange={handleJsonImport} style={{ display: 'none' }}/>
         <button onClick={() => jsonFileRef.current?.click()} style={{ ...sBtn(false), width: '100%', padding: 12, fontSize: 14, color: '#15803D', border: '1.5px solid #16A34A' }}>
@@ -653,79 +660,83 @@ export default function IOPage({ data, update, toast, saveClassRosters, initialC
 
       {/* Print modal */}
       <Sheet open={printModal} title="🪪 พิมพ์บัตรประวัตินักเรียน" onClose={() => setPrintModal(false)}>
-        {(() => {
-          const hrStudents = data.students
-            .filter(s => s.classId === data.homeroom)
-            .sort((a, b) => (a.number || 999) - (b.number || 999));
-          const allSelected = hrStudents.every(s => printSelected.has(s.id));
-          return (
-            <>
-              {/* Header row */}
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: C.text }}>
-                  ห้อง {data.homeroom} — เลือกแล้ว {printSelected.size} / {hrStudents.length} คน
-                </div>
-                <button
-                  onClick={() => setPrintSelected(allSelected ? new Set() : new Set(hrStudents.map(s => s.id)))}
-                  style={{ fontSize: 12, fontWeight: 700, color: '#B91C1C', background: 'transparent', border: '1px solid #B91C1C', borderRadius: 8, padding: '4px 12px', cursor: 'pointer', fontFamily: 'inherit' }}
-                >
-                  {allSelected ? 'ยกเลิกทั้งหมด' : 'เลือกทั้งหมด'}
-                </button>
-              </div>
+        {printModal && (
+          <ProfileData data={data} students={data.students.filter(s => s.classId === data.homeroom)} loadProfiles={loadProfiles}>
+            {({ profiles }) => {
+              const hrStudents = data.students
+                .filter(s => s.classId === data.homeroom)
+                .sort((a, b) => (a.number || 999) - (b.number || 999));
+              const allSelected = hrStudents.every(s => printSelected.has(s.id));
+              return (
+                <>
+                  {/* Header row */}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: C.text }}>
+                      ห้อง {data.homeroom} — เลือกแล้ว {printSelected.size} / {hrStudents.length} คน
+                    </div>
+                    <button
+                      onClick={() => setPrintSelected(allSelected ? new Set() : new Set(hrStudents.map(s => s.id)))}
+                      style={{ fontSize: 12, fontWeight: 700, color: '#B91C1C', background: 'transparent', border: '1px solid #B91C1C', borderRadius: 8, padding: '4px 12px', cursor: 'pointer', fontFamily: 'inherit' }}
+                    >
+                      {allSelected ? 'ยกเลิกทั้งหมด' : 'เลือกทั้งหมด'}
+                    </button>
+                  </div>
 
-              {/* Student list */}
-              <div style={{ maxHeight: '46vh', overflowY: 'auto', border: `1px solid ${C.border}`, borderRadius: 12, marginBottom: 14 }}>
-                {hrStudents.length === 0 ? (
-                  <div style={{ padding: 24, textAlign: 'center', color: C.muted, fontSize: 14 }}>ไม่มีนักเรียนในห้องประจำชั้น</div>
-                ) : hrStudents.map((s, i) => {
-                  const checked = printSelected.has(s.id);
-                  const hasPhoto = !!(data.profiles?.[s.id]?.profilePhoto);
-                  return (
-                    <label key={s.id} style={{
-                      display: 'flex', alignItems: 'center', gap: 12,
-                      padding: '10px 14px',
-                      borderBottom: i < hrStudents.length - 1 ? `1px solid ${C.border}` : 'none',
-                      cursor: 'pointer',
-                      background: checked ? '#FFF5F5' : 'transparent',
-                      transition: 'background 0.15s',
-                    }}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => togglePrintStudent(s.id)}
-                        style={{ width: 18, height: 18, accentColor: '#B91C1C', flexShrink: 0 }}
-                      />
-                      <span style={{ fontSize: 13, color: C.muted, fontWeight: 600, minWidth: 28 }}>{s.number || '-'}</span>
-                      <span style={{ flex: 1, fontSize: 14, fontWeight: 600, color: C.text }}>
-                        {s.name}
-                        {s.nickname ? <span style={{ fontWeight: 400, color: C.muted, fontSize: 12 }}> ({s.nickname})</span> : null}
-                        {s.chineseName ? <span style={{ color: '#B91C1C', fontSize: 13, marginLeft: 6 }}>{s.chineseName}</span> : null}
-                      </span>
-                      <span style={{ fontSize: 11, color: hasPhoto ? '#16A34A' : '#D1D5DB', flexShrink: 0 }}>
-                        {hasPhoto ? '📷' : '○'}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
+                  {/* Student list */}
+                  <div style={{ maxHeight: '46vh', overflowY: 'auto', border: `1px solid ${C.border}`, borderRadius: 12, marginBottom: 14 }}>
+                    {hrStudents.length === 0 ? (
+                      <div style={{ padding: 24, textAlign: 'center', color: C.muted, fontSize: 14 }}>ไม่มีนักเรียนในห้องประจำชั้น</div>
+                    ) : hrStudents.map((s, i) => {
+                      const checked = printSelected.has(s.id);
+                      const hasPhoto = !!(profiles[s.id]?.profilePhoto);
+                      return (
+                        <label key={s.id} style={{
+                          display: 'flex', alignItems: 'center', gap: 12,
+                          padding: '10px 14px',
+                          borderBottom: i < hrStudents.length - 1 ? `1px solid ${C.border}` : 'none',
+                          cursor: 'pointer',
+                          background: checked ? '#FFF5F5' : 'transparent',
+                          transition: 'background 0.15s',
+                        }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => togglePrintStudent(s.id)}
+                            style={{ width: 18, height: 18, accentColor: '#B91C1C', flexShrink: 0 }}
+                          />
+                          <span style={{ fontSize: 13, color: C.muted, fontWeight: 600, minWidth: 28 }}>{s.number || '-'}</span>
+                          <span style={{ flex: 1, fontSize: 14, fontWeight: 600, color: C.text }}>
+                            {s.name}
+                            {s.nickname ? <span style={{ fontWeight: 400, color: C.muted, fontSize: 12 }}> ({s.nickname})</span> : null}
+                            {s.chineseName ? <span style={{ color: '#B91C1C', fontSize: 13, marginLeft: 6 }}>{s.chineseName}</span> : null}
+                          </span>
+                          <span style={{ fontSize: 11, color: hasPhoto ? '#16A34A' : '#D1D5DB', flexShrink: 0 }}>
+                            {hasPhoto ? '📷' : '○'}
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
 
-              <div style={{ background: '#FFF5F5', border: '1px solid #FECACA', borderRadius: 10, padding: '10px 14px', marginBottom: 14, fontSize: 12, color: '#7F1D1D', lineHeight: 1.7 }}>
-                💡 หน้าต่างพิมพ์จะเปิดขึ้นอัตโนมัติ — เลือก "Save as PDF" เพื่อบันทึกเป็นไฟล์
-              </div>
+                  <div style={{ background: '#FFF5F5', border: '1px solid #FECACA', borderRadius: 10, padding: '10px 14px', marginBottom: 14, fontSize: 12, color: '#7F1D1D', lineHeight: 1.7 }}>
+                    💡 หน้าต่างพิมพ์จะเปิดขึ้นอัตโนมัติ — เลือก "Save as PDF" เพื่อบันทึกเป็นไฟล์
+                  </div>
 
-              <div style={{ display: 'flex', gap: 10 }}>
-                <button onClick={() => setPrintModal(false)} style={{ ...sBtn(false), flex: 1 }}>ยกเลิก</button>
-                <button
-                  onClick={doPrintCards}
-                  disabled={printSelected.size === 0}
-                  style={{ ...sBtn(true), flex: 2, background: printSelected.size ? 'linear-gradient(135deg,#B91C1C,#991B1B)' : '#ccc', cursor: printSelected.size ? 'pointer' : 'default' }}
-                >
-                  🖨️ พิมพ์ {printSelected.size > 0 ? `(${printSelected.size} คน)` : ''}
-                </button>
-              </div>
-            </>
-          );
-        })()}
+                  <div style={{ display: 'flex', gap: 10 }}>
+                    <button onClick={() => setPrintModal(false)} style={{ ...sBtn(false), flex: 1 }}>ยกเลิก</button>
+                    <button
+                      onClick={() => doPrintCards(profiles)}
+                      disabled={printSelected.size === 0}
+                      style={{ ...sBtn(true), flex: 2, background: printSelected.size ? 'linear-gradient(135deg,#B91C1C,#991B1B)' : '#ccc', cursor: printSelected.size ? 'pointer' : 'default' }}
+                    >
+                      🖨️ พิมพ์ {printSelected.size > 0 ? `(${printSelected.size} คน)` : ''}
+                    </button>
+                  </div>
+                </>
+              );
+            }}
+          </ProfileData>
+        )}
       </Sheet>
 
       {/* Export card */}

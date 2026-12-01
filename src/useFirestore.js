@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { doc, setDoc, getDoc, onSnapshot, runTransaction } from "firebase/firestore";
+import { doc, setDoc, getDoc, getDocFromServer, onSnapshot, runTransaction, writeBatch, deleteField } from "firebase/firestore";
 import { db, authReady } from "./firebase";
 import { replaceClassRosters } from "./roster";
 import { randomPin } from "./utils";
@@ -100,7 +100,8 @@ const splitData = (fullData) => {
 // รวม main doc + monthly maps กลับเป็น data object ที่แอปใช้
 const mergeData = (mainDoc, attCache) => ({
   ...mainDoc,
-  attendance: Object.values(attCache).flat(),
+  attendance: (mainDoc.attendanceMonths || []).flatMap(ym => attCache[ym]),
+  profiles: mainDoc.profiles || {},
 });
 
 // ─── ตรวจว่า doc นี้เป็น "ข้อมูลว่างเปล่า" (เพิ่งสร้างใหม่) หรือเปล่า
@@ -108,6 +109,7 @@ const isEmptyDoc = (d) =>
   !d || (!d.emptyRosterConfirmed && (!d.students || d.students.length === 0) && (!d.subjects || d.subjects.length <= 1));
 
 export default function useFirestore() {
+  const [loginData,   setLoginData]   = useState(null);
   const [data,        setData]        = useState(null);
   const [loading,     setLoading]     = useState(true);
   const [error,       setError]       = useState(null);
@@ -119,6 +121,8 @@ export default function useFirestore() {
   const rosterRef = useRef(null);
   const rosterSavingRef = useRef(false);
   const attCacheRef = useRef({});   // { "2569-05": [records…], … }
+  const profileCacheRef = useRef(new Map());
+  const pendingProfilesRef = useRef(new Map());
 
   // ─── Realtime listener on main doc ────────────────────────────────────────
   useEffect(() => {
@@ -128,209 +132,191 @@ export default function useFirestore() {
       return;
     }
 
-    const mainRef   = doc(db, COLLECTION, MAIN_DOC);
-    let   mounted   = true;
-    let   unsubscribe = () => {};
-    let   snapshotVersion = 0;
+    const mainRef = doc(db, COLLECTION, MAIN_DOC);
+    const backupRef = doc(db, COLLECTION, 'backup_latest');
+    const pendingMonths = new Map();
+    let mounted = true;
+    let unsubscribe = () => {};
+    let snapshotVersion = 0;
+    let loginReady = false;
+    let initialLoadComplete = false;
 
-    const timeoutId = setTimeout(() => {
-      setError("การเชื่อมต่อใช้เวลานานผิดปกติ กรุณาตรวจสอบอินเทอร์เน็ตหรือ Firebase Rules");
-      setLoading(false);
-    }, 10000);
-
-    // รอ anonymous auth สำเร็จก่อน แล้วค่อยเริ่ม Firestore listener
-    // ป้องกัน permission-denied ก่อน token พร้อม
-    authReady.then((user) => {
-      if (!mounted) return;
-      if (!user) {
-        clearTimeout(timeoutId);
-        setError("ไม่สามารถยืนยันตัวตนกับ Firebase ได้ กรุณา Enable Anonymous Auth ใน Firebase Console");
+    let timeoutId;
+    const startTimeout = (message) => {
+      clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        setError(message);
         setLoading(false);
-        return;
+      }, 10000);
+    };
+    startTimeout("เชื่อมต่อฐานข้อมูลนานผิดปกติ กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองอีกครั้ง");
+
+    const fail = (message) => {
+      clearTimeout(timeoutId);
+      setError(message);
+      setLoading(false);
+    };
+
+    const getMonth = (ym) => {
+      if (ym in attCacheRef.current) return attCacheRef.current[ym];
+      if (!pendingMonths.has(ym)) {
+        const request = getDocFromServer(doc(db, COLLECTION, attDocId(ym)))
+          .then(snap => {
+            const records = snap.exists() ? (snap.data().records || []) : [];
+            if (mounted) attCacheRef.current[ym] = records;
+            return records;
+          })
+          .finally(() => pendingMonths.delete(ym));
+        pendingMonths.set(ym, request);
       }
-      startListener();
-    });
+      return pendingMonths.get(ym);
+    };
+
+    const findBackup = async () => {
+      const local = loadLocalBackup();
+      if (local?.data?.students?.length > 0) {
+        return { ts: local.ts, studentCount: local.data.students.length, source: 'local' };
+      }
+
+      const backup = (await getDocFromServer(backupRef)).data();
+      if (backup?._studentCount > 0) {
+        const ts = backup._backupAt ? new Date(backup._backupAt).getTime() : Date.now();
+        return { ts, studentCount: backup._studentCount, source: 'firestore' };
+      }
+      return null;
+    };
+
+    const migrateLegacyData = async (main) => {
+      const legacyAttendance = Array.isArray(main.attendance) && main.attendance.length > 0 && !main.attendanceMonths;
+      const profiles = Object.entries(main.profiles || {});
+      if (!legacyAttendance && profiles.length === 0) return main;
+
+      const { mainDoc, byMonth } = splitData(main);
+      const batch = writeBatch(db);
+      if (legacyAttendance) {
+        for (const [ym, records] of Object.entries(byMonth)) {
+          batch.set(doc(db, COLLECTION, attDocId(ym)), sanitize({ records }));
+        }
+      } else {
+        mainDoc.attendanceMonths = main.attendanceMonths || [];
+      }
+      // Keep the original fields until all child documents have been written.
+      // Limit each batch so older rosters with more than 500 profiles can migrate.
+      let profileBatch = writeBatch(db);
+      let writes = 0;
+      for (const [id, profile] of profiles) {
+        profileBatch.set(doc(db, COLLECTION, profileDocId(id)), sanitize(profile));
+        writes += 1;
+        if (writes === 400) {
+          await profileBatch.commit();
+          profileBatch = writeBatch(db);
+          writes = 0;
+        }
+      }
+      if (writes) await profileBatch.commit();
+      const fields = {};
+      if (legacyAttendance) {
+        fields.attendance = deleteField();
+        fields.attendanceMonths = mainDoc.attendanceMonths;
+      }
+      if (profiles.length) fields.profiles = deleteField();
+      batch.update(mainRef, fields);
+      await batch.commit();
+      return mainDoc;
+    };
 
     const startListener = () => {
-    unsubscribe = onSnapshot(
-      mainRef,
-      async (snap) => {
-        clearTimeout(timeoutId);
-        if (!mounted) return;
+      unsubscribe = onSnapshot(mainRef, { includeMetadataChanges: true }, async (snap) => {
+        // A local cache miss does not confirm that main_data is absent on the server.
+        if (!mounted || snap.metadata.fromCache || snap.metadata.hasPendingWrites
+          || dirtyRef.current || rosterSavingRef.current) return;
+
         const version = ++snapshotVersion;
+        const isCurrent = () => mounted && version === snapshotVersion
+          && !dirtyRef.current && !rosterSavingRef.current;
 
-        let mainDoc;
-
-        if (!snap.exists()) {
-          // ── กันกันไว้: ตรวจซ้ำด้วย getDoc ก่อนเขียน initData ──────────────
-          // onSnapshot บางครั้งแจ้ง exists=false ระหว่าง network glitch
-          // ถ้า getDoc ยืนยันว่าไม่มีจริง ค่อยสร้าง default
-          let confirmed = false;
-          try {
-            const confirmSnap = await getDoc(mainRef);
-            confirmed = !confirmSnap.exists();
-            if (!confirmed) {
-              // document มีอยู่จริง — ใช้ข้อมูลจาก confirmSnap แทน
-              console.warn("⚠️ onSnapshot said no-exist but getDoc found document — using getDoc data");
-              mainDoc = confirmSnap.data();
-            }
-          } catch (e) {
-            // getDoc ล้มเหลว — ไม่เขียน initData ทับ
-            console.error("getDoc confirm failed:", e);
-            if (mounted) { setLoading(false); }
-            return;
-          }
-
-          if (confirmed) {
-            // ── ตรวจ localStorage backup ก่อนเขียน initData ────────────────
-            const backup = loadLocalBackup();
-            if (backup?.data?.students?.length > 0) {
-              // มี backup ที่มีข้อมูลจริง — แจ้งเตือนแทนการเขียนทับ
-              console.warn("⚠️ Firebase doc missing but local backup exists — NOT writing initData");
-              if (mounted) {
-                setBackupAlert({ ts: backup.ts, studentCount: backup.data.students.length });
-                setLoading(false);
-              }
-              return;
-            }
-
-            // ไม่มี backup — สร้าง default ใหม่จริงๆ
-            const full = initData();
-            const { mainDoc: md } = splitData(full);
-            try {
-              await setDoc(mainRef, sanitize(md));
-              mainDoc = md;
-              console.log("✅ Created new default document");
-            } catch (err) {
-              setError("ไม่มีสิทธิ์สร้างข้อมูลเริ่มต้น (ติด Firebase Rules)");
+        try {
+          let main = snap.data();
+          if (isEmptyDoc(main)) {
+            const alert = await findBackup();
+            if (!isCurrent()) return;
+            setBackupAlert(alert);
+            if (!main && alert) {
+              clearTimeout(timeoutId);
               setLoading(false);
               return;
             }
           }
-        } else {
-          mainDoc = snap.data();
 
-          // ── MIGRATION: ถ้าข้อมูลเก่าเก็บ attendance ไว้ใน main_data ────────
-          if (
-            Array.isArray(mainDoc.attendance) &&
-            mainDoc.attendance.length > 0 &&
-            !mainDoc.attendanceMonths
-          ) {
-            console.log("🔄 Migrating attendance to monthly docs…");
-            const { mainDoc: newMain, byMonth } = splitData({
-              ...mainDoc,
-              attendance: mainDoc.attendance,
+          if (!main) {
+            // A second client may have initialized the document while we checked the backup.
+            await runTransaction(db, async transaction => {
+              if ((await transaction.get(mainRef)).exists()) return;
+              transaction.set(mainRef, sanitize(splitData(initData()).mainDoc));
             });
-            for (const [ym, records] of Object.entries(byMonth)) {
-              await setDoc(
-                doc(db, COLLECTION, attDocId(ym)),
-                sanitize({ records })
-              );
-              attCacheRef.current[ym] = records;
-            }
-            await setDoc(mainRef, sanitize(newMain));
-            mainDoc = newMain;
-            console.log("✅ Migration complete");
-          }
-        }
-
-        // ถ้ามี dirty write ค้างอยู่ ให้ใช้ local state ต่อไปก่อน
-        if (dirtyRef.current) {
-          setLoading(false);
-          return;
-        }
-
-        // โหลด monthly attendance docs ที่ยังไม่อยู่ใน cache
-        const months  = mainDoc.attendanceMonths || [];
-        const toFetch = months.filter(ym => !(ym in attCacheRef.current));
-        for (const ym of toFetch) {
-          try {
-            const attSnap = await getDoc(doc(db, COLLECTION, attDocId(ym)));
-            attCacheRef.current[ym] = attSnap.exists()
-              ? (attSnap.data().records || [])
-              : [];
-          } catch (e) {
-            console.warn("Could not load att doc", ym, e);
-            attCacheRef.current[ym] = [];
-          }
-        }
-
-        // ── โหลด profiles จาก separate docs (หรือ migrate จาก main_data) ────────
-        const studentIds = (mainDoc.students || []).map(s => s.id);
-        const profilesMap = {};
-
-        if (studentIds.length > 0) {
-          if (mainDoc.profiles && Object.keys(mainDoc.profiles).length > 0) {
-            // MIGRATION: main_data มี profiles เก่าฝังอยู่ → ย้ายไป separate docs
-            console.log('🔄 Migrating', Object.keys(mainDoc.profiles).length, 'profiles to separate docs…');
-            for (const [id, profile] of Object.entries(mainDoc.profiles)) {
-              profilesMap[id] = profile;
-              try {
-                await setDoc(doc(db, COLLECTION, profileDocId(id)), sanitize(profile));
-              } catch (e) { console.warn('Profile migration failed for', id, e); }
-            }
-            // ลบ profiles ออกจาก main_data เพื่อลดขนาด doc
-            try {
-              const { profiles: _, ...cleanMain } = mainDoc;
-              await setDoc(mainRef, sanitize(cleanMain));
-              console.log('✅ Profiles migrated & removed from main_data');
-            } catch (e) { console.warn('Could not remove profiles from main_data:', e); }
-          } else {
-            // โหลด profiles จาก separate docs แบบขนาน
-            await Promise.all(studentIds.map(async id => {
-              try {
-                const snap = await getDoc(doc(db, COLLECTION, profileDocId(id)));
-                if (snap.exists()) profilesMap[id] = snap.data();
-              } catch (e) { console.warn('Could not load profile', id, e); }
-            }));
-          }
-        }
-
-        if (mounted) {
-          const merged = mergeData(mainDoc, attCacheRef.current);
-          merged.profiles = profilesMap; // inject profiles from separate docs
-
-          // ── ตรวจว่า Firebase data ว่างเปล่าแต่มี backup ────────────────────
-          if (isEmptyDoc(mainDoc)) {
-            // ลำดับ 1: ตรวจ localStorage
-            const localBackup = loadLocalBackup();
-            if (localBackup?.data?.students?.length > 0) {
-              console.warn("⚠️ Firebase has empty data but localStorage backup has students — showing alert");
-              setBackupAlert({ ts: localBackup.ts, studentCount: localBackup.data.students.length, source: 'local' });
-            } else {
-              // ลำดับ 2: ตรวจ Firestore backup_latest
-              try {
-                const fbBackupSnap = await getDoc(doc(db, COLLECTION, 'backup_latest'));
-                if (fbBackupSnap.exists()) {
-                  const fbBackup = fbBackupSnap.data();
-                  if (fbBackup._studentCount > 0) {
-                    console.warn("⚠️ Firebase has empty data but backup_latest has students — showing alert");
-                    const backupTs = fbBackup._backupAt ? new Date(fbBackup._backupAt).getTime() : Date.now();
-                    setBackupAlert({ ts: backupTs, studentCount: fbBackup._studentCount, source: 'firestore' });
-                  }
-                }
-              } catch (e) {
-                console.warn("Could not check backup_latest:", e.message);
-              }
-            }
+            return; // The listener will receive the new document.
           }
 
-          if (version !== snapshotVersion || dirtyRef.current || rosterSavingRef.current) return;
+          if (!isCurrent()) return;
+          if (!loginReady) {
+            startTimeout("โหลดข้อมูลห้องเรียนนานผิดปกติ กรุณาลองอีกครั้ง");
+            loginReady = true;
+          }
+          if (!initialLoadComplete) {
+            setLoginData(main);
+            setError(null);
+            setLoading(true);
+          }
+
+          main = await migrateLegacyData(main);
+          if (!isCurrent()) return;
+          await Promise.all((main.attendanceMonths || []).map(getMonth));
+          if (!isCurrent()) return;
+
+          const merged = mergeData(main, attCacheRef.current);
           rosterRef.current = merged.students;
-          setData(merged);
+          initialLoadComplete = true;
+          clearTimeout(timeoutId);
+          setError(null);
+          setData(prev => ({ ...merged, profiles: { ...prev?.profiles, ...merged.profiles } }));
           setLoading(false);
+        } catch (err) {
+          if (!isCurrent()) return;
+          console.error("Firestore load failed:", err);
+          fail(loginReady ? "โหลดข้อมูลห้องเรียนไม่สำเร็จ กรุณาลองอีกครั้ง" : "โหลดข้อมูลหลักจาก Firebase ไม่สำเร็จ กรุณาลองอีกครั้ง");
         }
-      },
-      (err) => {
-        clearTimeout(timeoutId);
+      }, (err) => {
+        if (!mounted) return;
         console.error("Firestore Error:", err);
-        setError("เกิดข้อผิดพลาดในการดึงข้อมูล: " + err.message);
-        setLoading(false);
-      }
-    );
-    }; // end startListener
+        fail("ดึงข้อมูลจาก Firebase ไม่สำเร็จ: " + err.message);
+      });
+    };
+
+    authReady.then((user) => {
+      if (!mounted) return;
+      if (user) startListener();
+      else fail("ยืนยันตัวตนกับ Firebase ไม่สำเร็จ กรุณาลองอีกครั้ง");
+    });
 
     return () => { mounted = false; clearTimeout(timeoutId); unsubscribe(); };
+  }, []);
+
+  const loadProfiles = useCallback(async (studentIds) => {
+    const pending = pendingProfilesRef.current;
+    const entries = await Promise.all([...new Set(studentIds)].map(id => {
+      if (!pending.has(id)) {
+        const request = getDocFromServer(doc(db, COLLECTION, profileDocId(id)))
+          .then(snapshot => {
+            const profile = snapshot.data();
+            profileCacheRef.current.set(id, profile);
+            return [id, profile];
+          })
+          .finally(() => pending.delete(id));
+        pending.set(id, request);
+      }
+      return pending.get(id);
+    }));
+    return Object.fromEntries(entries.filter(([, profile]) => profile));
   }, []);
 
   // ─── Auto-save (debounced 800 ms) ──────────────────────────────────────────
@@ -382,7 +368,13 @@ export default function useFirestore() {
         setSaveStatus('saved');
 
         // ── บันทึก backup ลง localStorage หลัง save สำเร็จ ────────────────
-        saveLocalBackup(data);
+        const previousProfiles = loadLocalBackup()?.data?.profiles || {};
+        const profiles = Object.fromEntries((data.students || []).flatMap(({ id }) => {
+          const profile = data.profiles?.[id] ?? (profileCacheRef.current.has(id)
+            ? profileCacheRef.current.get(id) : previousProfiles[id]);
+          return profile ? [[id, profile]] : [];
+        }));
+        saveLocalBackup({ ...data, profiles });
 
         // ── บันทึก backup ลง Firestore (app_data/backup_latest) ─────────────
         // ต่างจาก main_data ตรงที่ไม่มี attendanceMonths — เป็น snapshot ล้วนๆ
@@ -469,6 +461,7 @@ export default function useFirestore() {
     const profileRef = doc(db, COLLECTION, profileDocId(studentId));
     const withTs = { ...profileData, updatedAt: new Date().toISOString() };
     await setDoc(profileRef, sanitize(withTs));
+    profileCacheRef.current.set(studentId, withTs);
     // อัปเดต local state ด้วย
     setData(prev => prev ? {
       ...prev,
@@ -540,5 +533,5 @@ export default function useFirestore() {
     },
   };
 
-  return { data, loading, error, update, systemActions, saveStatus, backupAlert, restoreFromBackup, saveProfileDirect, saveClassRosters };
+  return { loginData, data, loading, error, loadProfiles, update, systemActions, saveStatus, backupAlert, restoreFromBackup, saveProfileDirect, saveClassRosters };
 }
