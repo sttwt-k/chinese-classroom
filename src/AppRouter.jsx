@@ -71,7 +71,7 @@ function BackupAlertModal({ alert, onRestore, onDismiss }) {
 }
 
 export default function AppRouter() {
-  const { data, loading, error, update, systemActions, saveStatus, backupAlert, restoreFromBackup, saveProfileDirect, saveClassRosters } = useFirestore();
+  const { loginData, data, loading, error, loadProfiles, update, systemActions, saveStatus, backupAlert, restoreFromBackup, saveProfileDirect, saveClassRosters } = useFirestore();
   const [alertDismissed, setAlertDismissed] = useState(false);
 
   const [user, setUser] = useState(() => {
@@ -104,26 +104,6 @@ export default function AppRouter() {
     setAlertDismissed(true);
   };
 
-  // Loading screen
-  if (loading) {
-    return (
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', background: C.bg }}>
-        <div style={{ fontSize: 64, color: C.red }}>中</div>
-        <div style={{ color: C.muted, marginTop: 12, fontWeight: 500 }}>กำลังเชื่อมต่อฐานข้อมูล...</div>
-      </div>
-    );
-  }
-
-  // Error screen (hard error from Firestore)
-  if (error && !data) {
-    return (
-      <div style={{ padding: 40, textAlign: 'center', color: C.red }}>
-        ข้อผิดพลาด: ไม่สามารถโหลดข้อมูลจาก Firebase ได้<br/>
-        กรุณาตรวจสอบแท็บ Rules ใน Firebase ของคุณ
-      </div>
-    );
-  }
-
   // Backup alert: Firebase is empty but local backup exists — show restore modal
   if (backupAlert && !alertDismissed) {
     return (
@@ -140,27 +120,35 @@ export default function AppRouter() {
     );
   }
 
-  // No data at all
-  if (!data) {
+  // Credentials only use the main document and are ready before attendance history.
+  if (!user && (data || loginData)) return <LoginScreen data={data || loginData} onLogin={handleLogin}/>;
+
+  if (loading) {
     return (
-      <div style={{ padding: 40, textAlign: 'center', color: C.red }}>
-        ข้อผิดพลาด: ไม่สามารถโหลดข้อมูลจาก Firebase ได้<br/>
-        กรุณาตรวจสอบแท็บ Rules ใน Firebase ของคุณ
+      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', background: C.bg }}>
+        <div style={{ fontSize: 64, color: C.red }}>中</div>
+        <div style={{ color: C.muted, marginTop: 12, fontWeight: 500 }}>{loginData ? "กำลังโหลดข้อมูลห้องเรียน..." : "กำลังเชื่อมต่อฐานข้อมูล..."}</div>
       </div>
     );
   }
 
-  // Login
-  if (!user) return <LoginScreen data={data} onLogin={handleLogin}/>;
+  if (!data) {
+    return (
+      <div role="alert" style={{ padding: 40, textAlign: 'center', color: C.red }}>
+        <p>{error || 'ไม่สามารถโหลดข้อมูลห้องเรียนได้'}</p>
+        <button onClick={() => window.location.reload()}>ลองอีกครั้ง</button>
+      </div>
+    );
+  }
 
   // Teacher
   if (user.role === 'teacher') {
-    return <TeacherApp data={data} update={update} systemActions={systemActions} saveStatus={saveStatus} onLogout={handleLogout} saveProfileDirect={saveProfileDirect} saveClassRosters={saveClassRosters}/>;
+    return <TeacherApp data={data} update={update} systemActions={systemActions} saveStatus={saveStatus} onLogout={handleLogout} loadProfiles={loadProfiles} saveProfileDirect={saveProfileDirect} saveClassRosters={saveClassRosters}/>;
   }
 
   // Student
   const studentData = data.students.find(s => s.id === user.id);
   if (!studentData) { handleLogout(); return null; }
 
-  return <StudentApp data={data} update={update} student={studentData} onLogout={handleLogout} saveProfileDirect={saveProfileDirect}/>;
+  return <StudentApp data={data} update={update} student={studentData} onLogout={handleLogout} loadProfiles={loadProfiles} saveProfileDirect={saveProfileDirect}/>;
 }

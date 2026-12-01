@@ -1,3 +1,4 @@
+import ProfileData from '../components/ProfileData';
 import React, { useState, useRef } from 'react';
 import { C, BLOOD_TYPES, RELIGIONS, MARITAL } from '../constants';
 import { sCard, sBtn, sInp, sTab, sLabel } from '../styles';
@@ -735,7 +736,7 @@ function SavingsSection({ data, update, role, hStu, myStudentId, toast }) {
 // ─────────────────────────────────────────────
 // HomeroomPage (default export)
 // ─────────────────────────────────────────────
-export default function HomeroomPage({ data, update, role, currentStudentId, toast, saveProfileDirect }) {
+export default function HomeroomPage({ data, update, role, currentStudentId, toast, loadProfiles, saveProfileDirect }) {
   const [sub, setSub] = useState('profile');
 
   const hStu = (data.students || [])
@@ -755,7 +756,9 @@ export default function HomeroomPage({ data, update, role, currentStudentId, toa
       </div>
 
       {sub === 'profile' && (
-        <ProfileSection data={data} update={update} saveProfileDirect={saveProfileDirect} role={role} hStu={hStu} myStudentId={currentStudentId} toast={toast}/>
+        <ProfileData data={data} students={role === 'teacher' ? hStu : hStu.filter(s => s.id === currentStudentId)} loadProfiles={loadProfiles}>
+          {fullData => <ProfileSection data={fullData} update={update} saveProfileDirect={saveProfileDirect} role={role} hStu={hStu} myStudentId={currentStudentId} toast={toast}/>}
+        </ProfileData>
       )}
       {sub === 'savings' && (
         <SavingsSection data={data} update={update} role={role} hStu={hStu} myStudentId={currentStudentId} toast={toast}/>

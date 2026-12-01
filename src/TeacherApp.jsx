@@ -26,7 +26,7 @@ function needsBackupReminder() {
   return days >= 7;
 }
 
-export default function TeacherApp({ data, update, systemActions, saveStatus, onLogout, saveProfileDirect, saveClassRosters }) {
+export default function TeacherApp({ data, update, systemActions, saveStatus, onLogout, loadProfiles, saveProfileDirect, saveClassRosters }) {
   const [page,       setPage]       = useState('home');
   const [rosterImportClasses, setRosterImportClasses] = useState([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -99,8 +99,8 @@ export default function TeacherApp({ data, update, systemActions, saveStatus, on
       {page === 'score'    && <ScoresPage    data={data} update={update} toast={toast}/>}
       {page === 'stu'      && <StudentsPage  data={data} update={update} toast={toast} saveClassRosters={saveClassRosters} openRosterImport={classIds => navigate('io', classIds)}/>}
       {page === 'stat'     && <StatsPage     data={data}/>}
-      {page === 'io'       && <IOPage        data={data} update={update} toast={toast} saveClassRosters={saveClassRosters} initialClasses={rosterImportClasses}/>}
-      {page === 'homeroom' && <HomeroomPage   data={data} update={update} role="teacher" currentStudentId={null} toast={toast} saveProfileDirect={saveProfileDirect}/>}
+      {page === 'io'       && <IOPage        data={data} update={update} toast={toast} loadProfiles={loadProfiles} saveClassRosters={saveClassRosters} initialClasses={rosterImportClasses}/>}
+      {page === 'homeroom' && <HomeroomPage   data={data} update={update} role="teacher" currentStudentId={null} toast={toast} loadProfiles={loadProfiles} saveProfileDirect={saveProfileDirect}/>}
       {page === 'cal'      && <CalendarPage   data={data} update={update} role="teacher" toast={toast}/>}
       {page === 'report'   && <ReportCardPage data={data}/>}
       {page === 'set'      && <SettingsPage   data={data} update={update} systemActions={systemActions} toast={toast}/>}
